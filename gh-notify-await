@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gh-notify-await: Poll GitHub notifications until new activity arrives, then describe it.
+
+usage() {
+  cat <<'EOF'
+Usage: gh notify-await [flags]
+
+Poll GitHub notifications until new activity arrives, then print a
+structured description of what happened. If matching notifications
+already exist, returns immediately.
+
+Flags:
+  --repo <owner/repo>      Only match notifications from this repo
+  --reason <reason>        Only match this reason (mention, review_requested, etc.)
+  --type <type>            Only match this subject type (PullRequest, Issue, etc.)
+  --participating          Only participating notifications
+  --interval <seconds>     Poll interval in seconds (default: 60, minimum: 10)
+  --timeout <seconds>      Maximum time to wait (exit 1 if exceeded)
+  --help                   Show this help message
+
+Exit codes:
+  0   Notification(s) found, description printed to stdout
+  1   Timeout exceeded, or runtime error
+  2   Bad arguments or usage error
+EOF
+}
+
+die() {
+  echo "Error: $1" >&2
+  exit "${2:-1}"
+}
+
+# --- Parse arguments ---
+
+filter_repo=""
+filter_reason=""
+filter_type=""
+participating=false
+interval=60
+timeout=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo)
+      [[ -n "${2:-}" ]] || die "--repo requires a value" 2
+      filter_repo="$2"
+      shift 2
+      ;;
+    --reason)
+      [[ -n "${2:-}" ]] || die "--reason requires a value" 2
+      filter_reason="$2"
+      shift 2
+      ;;
+    --type)
+      [[ -n "${2:-}" ]] || die "--type requires a value" 2
+      filter_type="$2"
+      shift 2
+      ;;
+    --participating)
+      participating=true
+      shift
+      ;;
+    --interval)
+      [[ -n "${2:-}" ]] || die "--interval requires a value" 2
+      interval="$2"
+      shift 2
+      ;;
+    --timeout)
+      [[ -n "${2:-}" ]] || die "--timeout requires a value" 2
+      timeout="$2"
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "Unknown flag: $1" 2
+      ;;
+    *)
+      die "Unexpected argument: $1" 2
+      ;;
+  esac
+done
+
+if ! [[ "$interval" =~ ^[0-9]+$ ]] || [[ "$interval" -lt 10 ]]; then
+  die "--interval must be a number >= 10" 2
+fi
+
+if [[ -n "$timeout" ]]; then
+  if ! [[ "$timeout" =~ ^[0-9]+$ ]] || [[ "$timeout" -lt 1 ]]; then
+    die "--timeout must be a positive number" 2
+  fi
+fi
+
+# --- Build API query ---
+
+api_path="notifications"
+if [[ "$participating" == "true" ]]; then
+  api_path="notifications?participating=true"
+fi
+
+# --- jq filter for client-side filtering ---
+
+jq_filter='.'
+if [[ -n "$filter_repo" ]]; then
+  jq_filter="$jq_filter | select(.repository.full_name == \"$filter_repo\")"
+fi
+if [[ -n "$filter_reason" ]]; then
+  jq_filter="$jq_filter | select(.reason == \"$filter_reason\")"
+fi
+if [[ -n "$filter_type" ]]; then
+  jq_filter="$jq_filter | select(.subject.type == \"$filter_type\")"
+fi
+
+# --- Fetch and filter notifications ---
+
+fetch_matching() {
+  local raw
+  raw=$(gh api "$api_path" 2>/dev/null) || return 1
+  echo "$raw" | jq -c "[.[] | $jq_filter]"
+}
+
+# --- Fetch detail for a notification's latest activity ---
+
+fetch_latest_activity() {
+  local comment_url="$1"
+  if [[ -z "$comment_url" || "$comment_url" == "null" ]]; then
+    return 1
+  fi
+
+  # Convert API URL to a gh api path (strip https://api.github.com/)
+  local api_path
+  api_path="${comment_url#https://api.github.com/}"
+
+  local detail
+  detail=$(gh api "$api_path" 2>/dev/null) || return 1
+
+  local user body created_at html_url
+  user=$(echo "$detail" | jq -r '.user.login // "unknown"')
+  body=$(echo "$detail" | jq -r '.body // "(no body)"')
+  created_at=$(echo "$detail" | jq -r '.created_at // .submitted_at // "unknown"')
+  html_url=$(echo "$detail" | jq -r '.html_url // "N/A"')
+  local id
+  id=$(echo "$detail" | jq -r '.id // "N/A"')
+
+  echo "Comment by @${user} (id: ${id})"
+  echo "URL: ${html_url}"
+  echo "Created at: ${created_at}"
+  echo "Body:"
+  echo "$body"
+}
+
+# --- Build HTML URL from notification ---
+
+notification_html_url() {
+  local subject_type="$1"
+  local subject_url="$2"
+  local repo_full_name="$3"
+
+  if [[ -z "$subject_url" || "$subject_url" == "null" ]]; then
+    echo "https://github.com/${repo_full_name}"
+    return
+  fi
+
+  # Convert API URL to HTML URL
+  # https://api.github.com/repos/owner/repo/pulls/42 -> https://github.com/owner/repo/pull/42
+  # https://api.github.com/repos/owner/repo/issues/9 -> https://github.com/owner/repo/issues/9
+  local html_url
+  html_url=$(echo "$subject_url" | sed 's|https://api.github.com/repos/|https://github.com/|; s|/pulls/|/pull/|')
+  echo "$html_url"
+}
+
+# --- Format and print matching notifications ---
+
+print_notifications() {
+  local notifications="$1"
+  local count
+  count=$(echo "$notifications" | jq 'length')
+
+  if [[ "$count" -eq 0 ]]; then
+    return 1
+  fi
+
+  local detail_limit=10
+
+  for i in $(seq 0 $(( count - 1 ))); do
+    local n
+    n=$(echo "$notifications" | jq -c ".[$i]")
+
+    local repo subject_title subject_type subject_url reason thread_id updated_at latest_comment_url
+    repo=$(echo "$n" | jq -r '.repository.full_name')
+    subject_title=$(echo "$n" | jq -r '.subject.title')
+    subject_type=$(echo "$n" | jq -r '.subject.type')
+    subject_url=$(echo "$n" | jq -r '.subject.url')
+    reason=$(echo "$n" | jq -r '.reason')
+    thread_id=$(echo "$n" | jq -r '.id')
+    updated_at=$(echo "$n" | jq -r '.updated_at')
+    latest_comment_url=$(echo "$n" | jq -r '.subject.latest_comment_url')
+
+    local html_url
+    html_url=$(notification_html_url "$subject_type" "$subject_url" "$repo")
+
+    if [[ "$i" -gt 0 ]]; then
+      echo ""
+    fi
+    echo "## Notification $((i + 1))"
+    echo "Repository: ${repo}"
+    echo "Subject: ${subject_title} (${subject_type})"
+    echo "Reason: ${reason}"
+    echo "Thread ID: ${thread_id}"
+    echo "Updated at: ${updated_at}"
+    echo "URL: ${html_url}"
+
+    # Fetch latest activity content (up to detail_limit)
+    if [[ "$i" -lt "$detail_limit" ]]; then
+      local activity
+      if activity=$(fetch_latest_activity "$latest_comment_url"); then
+        echo ""
+        echo "### Latest activity"
+        echo "$activity"
+      fi
+    else
+      echo ""
+      echo "(detail fetching skipped, limit of ${detail_limit} reached)"
+    fi
+  done
+}
+
+# --- Main loop ---
+
+echo "Checking for notifications..." >&2
+
+start_time=$(date +%s)
+first_check=true
+
+while true; do
+  # Check timeout before sleeping (but not on first iteration)
+  if [[ "$first_check" != "true" ]]; then
+    if [[ -n "$timeout" ]]; then
+      elapsed=$(( $(date +%s) - start_time ))
+      remaining=$(( timeout - elapsed ))
+      if [[ "$remaining" -le 0 ]]; then
+        echo "Timeout after ${timeout}s with no matching notifications." >&2
+        exit 1
+      fi
+      if [[ "$remaining" -lt "$interval" ]]; then
+        sleep "$remaining"
+        echo "Timeout after ${timeout}s with no matching notifications." >&2
+        exit 1
+      fi
+    fi
+
+    sleep "$interval"
+  fi
+  first_check=false
+
+  # Fetch notifications
+  notifications=$(fetch_matching) || continue
+
+  # Check if any notifications match
+  count=$(echo "$notifications" | jq 'length')
+  if [[ "$count" -gt 0 ]]; then
+    print_notifications "$notifications"
+    exit 0
+  fi
+
+  echo "No matching notifications. Waiting (interval: ${interval}s)..." >&2
+done
